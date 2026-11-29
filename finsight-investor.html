@@ -501,6 +501,153 @@
 
         </section>
 
+
+        <!-- ================================================
+             ANNUAL REPORT AI
+             ================================================ -->
+
+        <section
+          id="annualReportAISection"
+          class="research-section ai-section"
+        >
+
+          <div class="section-heading">
+
+            <div>
+
+              <span class="eyebrow">
+                FINSIGHT AI
+              </span>
+
+              <h3>
+                Annual-report intelligence
+              </h3>
+
+            </div>
+
+            <span class="evidence-badge">
+              EVIDENCE GROUNDED
+            </span>
+
+          </div>
+
+          <p class="section-intro">
+            FinSight analyzes management commentary, risks, auditor
+            observations, governance, related parties, capital
+            allocation and changes across reporting years, using only
+            the uploaded annual report.
+          </p>
+
+          <div class="ai-actions">
+
+            <input
+              id="aiFile"
+              type="file"
+              accept=".pdf,application/pdf"
+              hidden
+            >
+
+            <label
+              id="aiFileButton"
+              class="file-button secondary"
+              for="aiFile"
+            >
+              Select report for AI
+            </label>
+
+            <button
+              id="runAIAnalysis"
+              class="primary"
+              type="button"
+            >
+              Run AI analysis
+            </button>
+
+          </div>
+
+          <div
+            id="aiAnalysisStatus"
+            class="status-message"
+            aria-live="polite"
+          ></div>
+
+          <div
+            id="aiAnalysisResult"
+            class="ai-result"
+            hidden
+          ></div>
+
+        </section>
+
+
+        <!-- ================================================
+             ASK FINSIGHT
+             ================================================ -->
+
+        <section
+          id="askFinSightSection"
+          class="research-section ai-section"
+        >
+
+          <div class="section-heading">
+
+            <div>
+
+              <span class="eyebrow">
+                ASK FINSIGHT
+              </span>
+
+              <h3>
+                Question the company evidence
+              </h3>
+
+            </div>
+
+          </div>
+
+          <p class="section-intro">
+            Ask about the business, financial statements, management,
+            risks, auditor, governance or any disclosure in the
+            uploaded report.
+          </p>
+
+          <form
+            id="askForm"
+            class="ask-form"
+          >
+
+            <textarea
+              id="askQuestion"
+              rows="3"
+              maxlength="1000"
+              placeholder="Example: How has cash generation changed across the reporting years?"
+              required
+            ></textarea>
+
+            <button
+              id="askButton"
+              class="primary"
+              type="submit"
+            >
+              Ask AI
+            </button>
+
+          </form>
+
+          <div
+            id="askStatus"
+            class="status-message"
+            aria-live="polite"
+          ></div>
+
+          <div
+            id="askResult"
+            class="ai-result"
+            hidden
+          ></div>
+
+        </section>
+
       </div>
 
     </main>
