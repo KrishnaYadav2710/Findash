@@ -24,7 +24,10 @@ const state = {
   validation: { consolidated_preferred: false, years_found: [], warnings: [] },
   selectedIndex: -1,
   activeTab: "financials",
-  busy: false
+  busy: false,
+  reportId: null,
+  aiFile: null,
+  aiBusy: false
 };
 
 let statusTimers = [];
@@ -170,6 +173,7 @@ async function api(url, options = {}) {
     const error = new Error(body?.error || `Request failed (HTTP ${response.status}).`);
 
     error.status = response.status;
+    error.code = body?.code || null;
     throw error;
   }
 
@@ -335,6 +339,10 @@ function resetDashboard() {
   state.financials = [];
   state.validation = { consolidated_preferred: false, years_found: [], warnings: [] };
   state.selectedIndex = -1;
+
+  state.reportId = null;
+  state.aiFile = null;
+  resetAiOutputs();
 
   hide(byId("companyWorkspace"));
   byId("uploadStatus").textContent = "No report loaded.";
@@ -518,8 +526,13 @@ async function uploadReport(event) {
     state.validation = result.validation;
     state.selectedIndex = result.financials.length - 1;
     state.activeTab = "financials";
+    state.reportId = body.report_id || null;
+    state.aiFile = null;
+
+    resetAiOutputs();
 
     renderDashboard();
+    describeAiReadiness();
 
     const count = result.financials.length;
     const notes = result.validation.warnings.length;
@@ -1234,6 +1247,241 @@ function renderResearchPanel() {
 
 
 /* ============================================================
+   7b. ANNUAL-REPORT AI (analysis + questions)
+   ============================================================ */
+
+function setAiStatus(id, message, isError = false) {
+  const element = byId(id);
+
+  element.textContent = message;
+  element.classList.toggle("is-error", Boolean(isError));
+}
+
+function resetAiOutputs() {
+  for (const id of ["aiAnalysisResult", "askResult"]) {
+    const box = byId(id);
+
+    box.innerHTML = "";
+    hide(box);
+  }
+
+  byId("aiAnalysisStatus").textContent = "";
+  byId("askStatus").textContent = "";
+  byId("askQuestion").value = "";
+  byId("aiFile").value = "";
+}
+
+function describeAiReadiness() {
+  if (state.aiFile) {
+    setAiStatus("aiAnalysisStatus", `Report selected for AI: ${state.aiFile.name}. Press Run AI analysis or ask a question.`);
+  } else if (state.reportId) {
+    setAiStatus("aiAnalysisStatus", "Report ready. Press Run AI analysis, or ask a question below.");
+  } else {
+    setAiStatus(
+      "aiAnalysisStatus",
+      "The report is not saved for AI. Choose “Select report for AI” and pick the PDF again.",
+      true
+    );
+  }
+}
+
+function selectReportForAI(event) {
+  const file = event.target.files?.[0];
+
+  if (!file) {
+    return;
+  }
+
+  if (!/\.pdf$/i.test(file.name) && file.type !== "application/pdf") {
+    setAiStatus("aiAnalysisStatus", "Only PDF files are accepted.", true);
+    event.target.value = "";
+    return;
+  }
+
+  if (file.size > MAX_UPLOAD_BYTES) {
+    setAiStatus("aiAnalysisStatus", "PDF exceeds 45 MB.", true);
+    event.target.value = "";
+    return;
+  }
+
+  // A freshly selected PDF always replaces the saved report on the server.
+  state.aiFile = file;
+  state.reportId = null;
+  describeAiReadiness();
+}
+
+async function aiRequest(url, fields) {
+  let options;
+
+  if (!state.reportId && state.aiFile) {
+    const form = new FormData();
+
+    form.append("report", state.aiFile);
+
+    for (const [key, value] of Object.entries(fields)) {
+      form.append(key, value);
+    }
+
+    options = { method: "POST", body: form };
+  } else {
+    options = {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...fields, report_id: state.reportId || "" })
+    };
+  }
+
+  try {
+    const body = await api(url, options);
+
+    if (body.report_id) {
+      state.reportId = body.report_id;
+      state.aiFile = null;
+    }
+
+    return body;
+  } catch (error) {
+    if (error.status === 401) {
+      state.session = null;
+      showLogin();
+    } else if (error.code === "report_expired") {
+      state.reportId = null;
+      describeAiReadiness();
+    }
+
+    throw error;
+  }
+}
+
+function pagesText(pages) {
+  return Array.isArray(pages) && pages.length
+    ? `PDF p. ${pages.join(", ")}`
+    : "";
+}
+
+function renderAnalysis(analysis) {
+  const box = byId("aiAnalysisResult");
+  const sections = Array.isArray(analysis?.sections) ? analysis.sections : [];
+
+  box.innerHTML = `
+    ${analysis.summary ? `<h4>Summary</h4><p>${escapeHTML(analysis.summary)}</p>` : ""}
+    ${sections
+      .map(
+        section => `
+          <h4>${escapeHTML(section.title)}</h4>
+          <ul>
+            ${section.findings
+              .map(
+                finding => `
+                  <li>
+                    ${escapeHTML(finding.point)}
+                    ${finding.evidence ? `<br><em>${escapeHTML(finding.evidence)}</em>` : ""}
+                    ${pagesText(finding.pages) ? `<br><small>${escapeHTML(pagesText(finding.pages))}</small>` : ""}
+                  </li>`
+              )
+              .join("")}
+          </ul>`
+      )
+      .join("")}
+    <p><strong>Confidence:</strong> ${escapeHTML(analysis.confidence || "Medium")}</p>
+    ${analysis.limitations ? `<p><strong>Limitations:</strong> ${escapeHTML(analysis.limitations)}</p>` : ""}
+    <p><small>AI-generated from the uploaded report. Verify against the source pages. Not investment advice.</small></p>
+  `;
+
+  show(box);
+}
+
+async function runAIAnalysis() {
+  if (state.aiBusy) {
+    return;
+  }
+
+  state.aiBusy = true;
+  byId("runAIAnalysis").disabled = true;
+  hide(byId("aiAnalysisResult"));
+  setAiStatus("aiAnalysisStatus", "Analyzing the annual report with Gemini… this can take up to a minute.");
+
+  try {
+    const body = await aiRequest("/api/ai/analyze-report", {});
+
+    renderAnalysis(body.analysis || {});
+    setAiStatus("aiAnalysisStatus", "Analysis complete.");
+  } catch (error) {
+    if (error.code !== "report_expired") {
+      setAiStatus("aiAnalysisStatus", error.message, true);
+    }
+  } finally {
+    state.aiBusy = false;
+    byId("runAIAnalysis").disabled = false;
+  }
+}
+
+function renderAnswer(body) {
+  const box = byId("askResult");
+  const paragraphs = String(body.answer || "")
+    .split(/\n{2,}/)
+    .filter(Boolean)
+    .map(text => `<p>${escapeHTML(text)}</p>`)
+    .join("");
+
+  box.innerHTML = `
+    <h4>${escapeHTML(body.question || "Answer")}</h4>
+    ${body.fallback ? `<p><strong>Local fallback:</strong> ${escapeHTML(body.notice || "Gemini was unavailable.")}</p>` : ""}
+    ${paragraphs}
+    ${
+      Array.isArray(body.evidence) && body.evidence.length
+        ? `<h4>Evidence</h4><ul>${body.evidence
+            .map(
+              item =>
+                `<li>${escapeHTML(item.point)} ${
+                  pagesText(item.pages) ? `<small>(${escapeHTML(pagesText(item.pages))})</small>` : ""
+                }</li>`
+            )
+            .join("")}</ul>`
+        : ""
+    }
+    <p><strong>Confidence:</strong> ${escapeHTML(body.confidence || "Medium")}${
+      body.found_in_report === false && !body.fallback ? " · Not clearly covered in the report" : ""
+    }</p>
+  `;
+
+  show(box);
+}
+
+async function askFinSight(event) {
+  event.preventDefault();
+
+  if (state.aiBusy) {
+    return;
+  }
+
+  const question = byId("askQuestion").value.trim();
+
+  if (question.length < 3) {
+    setAiStatus("askStatus", "Please type a question about the report.", true);
+    return;
+  }
+
+  state.aiBusy = true;
+  byId("askButton").disabled = true;
+  hide(byId("askResult"));
+  setAiStatus("askStatus", "Reading the report to answer your question…");
+
+  try {
+    const body = await aiRequest("/api/ai/ask", { question });
+
+    renderAnswer(body);
+    setAiStatus("askStatus", body.fallback ? "Answered from extracted figures only." : "");
+  } catch (error) {
+    setAiStatus("askStatus", error.message, true);
+  } finally {
+    state.aiBusy = false;
+    byId("askButton").disabled = false;
+  }
+}
+
+
+/* ============================================================
    8. EVENTS + INIT
    ============================================================ */
 
@@ -1242,6 +1490,9 @@ function bindEvents() {
   byId("logoutButton").addEventListener("click", logout);
   byId("usageDownload").addEventListener("click", downloadUsage);
   byId("companyFile").addEventListener("change", uploadReport);
+  byId("aiFile").addEventListener("change", selectReportForAI);
+  byId("runAIAnalysis").addEventListener("click", runAIAnalysis);
+  byId("askForm").addEventListener("submit", askFinSight);
 
   // Redraw the chart whenever its container changes size.
   const shell = byId("performanceChart").parentElement;
