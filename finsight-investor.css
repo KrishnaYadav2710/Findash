@@ -1896,3 +1896,60 @@ textarea:focus-visible {
     grid-template-columns: 1fr;
   }
 }
+
+/* ==========================================================
+   AI SECTIONS (v5.1)
+   ========================================================== */
+
+.status-message.is-error {
+  color: var(--bad);
+}
+
+.ai-actions .file-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+
+  width: auto;
+  min-height: 48px;
+
+  padding: 10px 22px;
+
+  color: var(--ink);
+
+  background: #ffffff;
+
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+
+  box-shadow: none;
+
+  font-weight: 800;
+
+  cursor: pointer;
+}
+
+.ai-actions .file-button:hover {
+  background: var(--surface-green);
+}
+
+.ai-result li {
+  margin-bottom: 12px;
+
+  line-height: 1.6;
+}
+
+.ai-result em {
+  color: var(--muted);
+}
+
+.ai-result small {
+  color: var(--muted);
+}
+
+.ai-actions button:disabled,
+.ask-form button:disabled {
+  opacity: 0.6;
+
+  cursor: progress;
+}
