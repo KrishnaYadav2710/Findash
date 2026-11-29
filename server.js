@@ -926,20 +926,20 @@ function parseGeminiJson(text) {
 }
 
 /** One generateContent call against one model. */
-async function generateOnce({ model, pdfPart, prompt }) {
+async function generateOnce({ model, pdfPart, prompt, schema, system, maxTokens }) {
   const response = await geminiFetch(
     `${GEMINI_API_BASE}/v1beta/models/${encodeURIComponent(model)}:generateContent`,
     {
       method: "POST",
       headers: geminiHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYSTEM_INSTRUCTION }] },
+        systemInstruction: { parts: [{ text: system || SYSTEM_INSTRUCTION }] },
         contents: [{ role: "user", parts: [pdfPart, { text: prompt }] }],
         generationConfig: {
           temperature: 0,
           responseMimeType: "application/json",
-          responseSchema: buildResponseSchema(),
-          maxOutputTokens: 16384
+          responseSchema: schema || buildResponseSchema(),
+          maxOutputTokens: maxTokens || 16384
         }
       })
     },
@@ -997,7 +997,7 @@ const RETRYABLE_KINDS = new Set(["overloaded", "quota", "network", "json"]);
 const FALLBACK_KINDS = new Set(["overloaded", "quota", "model", "network", "timeout", "json"]);
 
 /** Primary model with retries, then optional fallback model. */
-async function runGemini({ pdfPart, prompt, retryDelays = RETRY_DELAYS_MS }) {
+async function runGemini({ pdfPart, prompt, schema, system, maxTokens, retryDelays = RETRY_DELAYS_MS }) {
   const models = [GEMINI_MODEL];
 
   if (GEMINI_FALLBACK_MODEL && GEMINI_FALLBACK_MODEL !== GEMINI_MODEL) {
@@ -1011,7 +1011,7 @@ async function runGemini({ pdfPart, prompt, retryDelays = RETRY_DELAYS_MS }) {
 
     for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
       try {
-        return { data: await generateOnce({ model, pdfPart, prompt }), model };
+        return { data: await generateOnce({ model, pdfPart, prompt, schema, system, maxTokens }), model };
       } catch (error) {
         lastError = error;
 
@@ -1586,8 +1586,29 @@ function mergeGapFill(financials, fillRows) {
  * Pass 1: full extraction. Pass 2 (only if core balance-sheet /
  * cash-flow fields are empty): targeted search for those fields.
  */
-async function extractFinancials(buffer, { retryDelays } = {}) {
-  const { part, cleanup } = await preparePdfPart(buffer, GEMINI_MODEL);
+async function extractFinancials(buffer, { retryDelays, keep = false } = {}) {
+  let kept = null;
+  let prepared = null;
+  let succeeded = false;
+
+  if (keep) {
+    // Keep the PDF in Gemini's file store so analysis / questions can reuse it.
+    try {
+      kept = await uploadPdfToGemini(buffer, GEMINI_MODEL);
+      prepared = {
+        part: { fileData: { mimeType: "application/pdf", fileUri: kept.uri } },
+        cleanup: async () => {}
+      };
+    } catch {
+      kept = null;
+    }
+  }
+
+  if (!prepared) {
+    prepared = await preparePdfPart(buffer, GEMINI_MODEL);
+  }
+
+  const { part, cleanup } = prepared;
 
   try {
     const first = await runGemini({
@@ -1633,10 +1654,241 @@ async function extractFinancials(buffer, { retryDelays } = {}) {
       }
     }
 
-    return { ...result, model: modelUsed };
+    succeeded = true;
+
+    return { ...result, model: modelUsed, file: kept };
   } finally {
     await cleanup();
+
+    if (kept && !succeeded) {
+      await deleteGeminiFile(kept);
+    }
   }
+}
+
+/* ---------- Annual-report AI (analysis + questions) ---------- */
+
+const ANALYSIS_CATEGORIES = [
+  "Management commentary",
+  "Key risks",
+  "Auditor observations",
+  "Governance",
+  "Related-party transactions",
+  "Capital allocation",
+  "Changes across years"
+];
+
+const AI_SYSTEM_INSTRUCTION = `You analyse annual reports for investors.
+Use ONLY what the uploaded report says. Never use outside knowledge and never invent figures.
+Cite the PDF page numbers (1-based page index of the PDF file) that support each point.
+If the report does not cover something, say so plainly. This is not investment advice. Return JSON only.`;
+
+const ANALYSIS_PROMPT = `Analyse this annual report and return JSON.
+- summary: 3-5 sentences on the business, the year and the main takeaways, grounded in the report.
+- sections: use these titles when the report supports them: ${ANALYSIS_CATEGORIES.join("; ")}.
+  Each section has up to 6 findings. Each finding has: point (one clear sentence), evidence (a short paraphrase or quote from the report), pages (PDF page numbers).
+  - Management commentary: outlook, strategy, performance drivers from the chairman / MD&A.
+  - Key risks: risks the company itself discloses, plus anything in the notes (contingent liabilities, litigation, concentration).
+  - Auditor observations: audit opinion type, key audit matters, emphasis of matter, qualifications, CARO remarks.
+  - Governance: board composition and independence, committees, promoter holding changes, remuneration, ESG/BRSR points.
+  - Related-party transactions: material transactions and balances.
+  - Capital allocation: capex, acquisitions, dividends, buybacks, debt raised or repaid.
+  - Changes across years: notable year-on-year changes the report itself highlights.
+  Omit a section entirely if the report says nothing about it.
+- confidence: High, Medium or Low.
+- limitations: anything you could not verify (for example scanned pages).`;
+
+function buildAnalysisSchema() {
+  return {
+    type: "OBJECT",
+    properties: {
+      summary: { type: "STRING" },
+      sections: {
+        type: "ARRAY",
+        items: {
+          type: "OBJECT",
+          properties: {
+            title: { type: "STRING", enum: ANALYSIS_CATEGORIES },
+            findings: {
+              type: "ARRAY",
+              items: {
+                type: "OBJECT",
+                properties: {
+                  point: { type: "STRING" },
+                  evidence: { type: "STRING", nullable: true },
+                  pages: { type: "ARRAY", items: { type: "INTEGER" } }
+                },
+                required: ["point", "pages"]
+              }
+            }
+          },
+          required: ["title", "findings"]
+        }
+      },
+      confidence: { type: "STRING", enum: ["High", "Medium", "Low"] },
+      limitations: { type: "STRING", nullable: true }
+    },
+    required: ["summary", "sections", "confidence"]
+  };
+}
+
+function buildAskSchema() {
+  return {
+    type: "OBJECT",
+    properties: {
+      answer: { type: "STRING" },
+      found_in_report: { type: "BOOLEAN" },
+      confidence: { type: "STRING", enum: ["High", "Medium", "Low"] },
+      evidence: {
+        type: "ARRAY",
+        items: {
+          type: "OBJECT",
+          properties: {
+            point: { type: "STRING" },
+            pages: { type: "ARRAY", items: { type: "INTEGER" } }
+          },
+          required: ["point", "pages"]
+        }
+      }
+    },
+    required: ["answer", "found_in_report", "confidence"]
+  };
+}
+
+const CONTEXT_FIELDS = [
+  "revenue", "ebitda", "net_income", "total_assets", "total_equity",
+  "total_debt", "cash", "operating_cash_flow", "capex"
+];
+
+function buildAskPrompt(question, company, financials) {
+  const context = Array.isArray(financials) && financials.length
+    ? `\nFor orientation, FinSight already extracted these figures (INR crore) from the report:\n${JSON.stringify(
+        financials.map(row => ({
+          financial_year: row.financial_year,
+          ...Object.fromEntries(CONTEXT_FIELDS.map(field => [field, row[field]]))
+        }))
+      )}\nPrefer the report text itself when it differs.`
+    : "";
+
+  return `Company: ${company?.name || "unknown"}.${context}
+
+Answer the investor's question using only the uploaded annual report.
+- Answer in plain language, concisely (at most about 200 words).
+- If the report does not contain the answer, set found_in_report to false and say what is missing.
+- evidence: up to 5 supporting points with PDF page numbers.
+
+Question: ${question}`;
+}
+
+function cleanPages(pages) {
+  return [
+    ...new Set(
+      (Array.isArray(pages) ? pages : [])
+        .map(toNumber)
+        .filter(page => Number.isInteger(page) && page > 0 && page < 5000)
+    )
+  ].sort((a, b) => a - b).slice(0, 8);
+}
+
+function pickConfidence(value) {
+  return ["High", "Medium", "Low"].find(
+    level => level.toLowerCase() === String(value || "").toLowerCase()
+  ) || "Medium";
+}
+
+function normalizeAnalysis(raw) {
+  const summary = cleanText(raw?.summary, 1500);
+  const sections = [];
+
+  for (const item of Array.isArray(raw?.sections) ? raw.sections : []) {
+    const title = ANALYSIS_CATEGORIES.find(
+      name => name.toLowerCase() === String(item?.title || "").toLowerCase()
+    );
+
+    if (!title) {
+      continue;
+    }
+
+    const findings = (Array.isArray(item.findings) ? item.findings : [])
+      .map(finding => ({
+        point: cleanText(finding?.point, 500),
+        evidence: cleanText(finding?.evidence, 500),
+        pages: cleanPages(finding?.pages)
+      }))
+      .filter(finding => finding.point)
+      .slice(0, 6);
+
+    if (findings.length) {
+      sections.push({ title, findings });
+    }
+  }
+
+  if (!summary && !sections.length) {
+    throw new GeminiError(
+      "Gemini returned no usable analysis for this report.",
+      { httpStatus: 502, kind: "empty" }
+    );
+  }
+
+  return {
+    summary: summary || "",
+    sections,
+    confidence: pickConfidence(raw?.confidence),
+    limitations: cleanText(raw?.limitations, 500)
+  };
+}
+
+function normalizeAnswer(raw) {
+  const answer = cleanText(raw?.answer, 2500);
+
+  if (!answer) {
+    throw new GeminiError(
+      "Gemini returned no answer.",
+      { httpStatus: 502, kind: "empty" }
+    );
+  }
+
+  return {
+    answer,
+    found_in_report: raw?.found_in_report !== false,
+    confidence: pickConfidence(raw?.confidence),
+    evidence: (Array.isArray(raw?.evidence) ? raw.evidence : [])
+      .map(item => ({
+        point: cleanText(item?.point, 400),
+        pages: cleanPages(item?.pages)
+      }))
+      .filter(item => item.point)
+      .slice(0, 5)
+  };
+}
+
+/** Used only when Gemini is unavailable: answers from already-extracted figures. */
+function localFallbackAnswer(company, financials) {
+  const row = financials?.[financials.length - 1];
+
+  if (!row) {
+    return null;
+  }
+
+  const labels = [
+    ["revenue", "Revenue"], ["ebitda", "EBITDA"], ["net_income", "Net profit"],
+    ["total_assets", "Total assets"], ["total_equity", "Total equity"],
+    ["total_debt", "Total debt"], ["cash", "Cash"],
+    ["operating_cash_flow", "Operating cash flow"], ["capex", "Capex"]
+  ];
+
+  const lines = labels
+    .filter(([field]) => row[field] !== null && row[field] !== undefined)
+    .map(([field, label]) => `${label}: ₹${row[field].toLocaleString("en-IN")} Cr`);
+
+  return {
+    answer:
+      "Gemini is unavailable right now, so this question could not be answered from the report text. " +
+      `Extracted figures for FY${row.financial_year} (${company?.name || "company"}): ${lines.join("; ")}.`,
+    found_in_report: false,
+    confidence: "Low",
+    evidence: []
+  };
 }
 
 // ==== PURE:END
@@ -1779,6 +2031,8 @@ app.post("/api/login", async (req, res) => {
 
 app.post("/api/logout", async (req, res) => {
   if (req.session) {
+    dropUserReports(req.session.name);
+
     await logEvent({
       username: req.session.name,
       eventType: "logout",
@@ -1899,9 +2153,13 @@ app.post(
 
     try {
       const sample = await sampleTextLength(buffer);
-      const result = await extractFinancials(buffer);
+      const result = await extractFinancials(buffer, { keep: true });
 
       if (!result.financials.length) {
+        if (result.file) {
+          await deleteGeminiFile(result.file);
+        }
+
         const scanned =
           sample.characters !== null && sample.characters < 200
             ? " The PDF contains insufficient extractable text (it may be a scan)."
@@ -1922,6 +2180,16 @@ app.post(
 
       const latest = result.financials[result.financials.length - 1];
 
+      const reportId = result.file
+        ? cacheReport({
+            username,
+            filename,
+            file: result.file,
+            company: result.company,
+            financials: result.financials
+          })
+        : null;
+
       await logEvent({
         username,
         eventType: "extraction_success",
@@ -1938,7 +2206,9 @@ app.post(
         financials: result.financials,
         validation: result.validation,
         provider: "gemini",
-        model: result.model
+        model: result.model,
+        report_id: reportId,
+        ai_ready: Boolean(reportId)
       });
     } catch (error) {
       const known =
@@ -1958,6 +2228,283 @@ app.post(
   }
 );
 
+
+
+/* ---------- Saved report (kept in Gemini's file store for AI follow-ups) ---------- */
+
+const REPORT_TTL_MS = 60 * 60 * 1000;
+const MAX_CACHED_REPORTS = 20;
+const reportCache = new Map();
+
+function dropReport(id) {
+  const entry = reportCache.get(id);
+
+  if (!entry) {
+    return;
+  }
+
+  reportCache.delete(id);
+
+  if (entry.file) {
+    deleteGeminiFile(entry.file);
+  }
+}
+
+function dropUserReports(username) {
+  for (const [id, entry] of reportCache) {
+    if (entry.username === username) {
+      dropReport(id);
+    }
+  }
+}
+
+function cacheReport({ username, filename, file, company, financials }) {
+  // One saved report per user: a new upload replaces the old one.
+  dropUserReports(username);
+
+  while (reportCache.size >= MAX_CACHED_REPORTS) {
+    dropReport(reportCache.keys().next().value);
+  }
+
+  const id = crypto.randomBytes(16).toString("hex");
+
+  reportCache.set(id, {
+    username,
+    filename,
+    file,
+    company,
+    financials,
+    expiresAt: Date.now() + REPORT_TTL_MS
+  });
+
+  return id;
+}
+
+function getReport(id, username) {
+  const entry = reportCache.get(id);
+
+  if (!entry || entry.username !== username) {
+    return null;
+  }
+
+  if (entry.expiresAt < Date.now()) {
+    dropReport(id);
+    return null;
+  }
+
+  entry.expiresAt = Date.now() + REPORT_TTL_MS;
+
+  return entry;
+}
+
+setInterval(() => {
+  for (const [id, entry] of reportCache) {
+    if (entry.expiresAt < Date.now()) {
+      dropReport(id);
+    }
+  }
+}, 5 * 60 * 1000).unref();
+
+
+/* ---------- AI: analyse report / ask a question ---------- */
+
+/**
+ * Finds the saved report, or (fallback) accepts a re-selected PDF in the
+ * "report" field and saves that. Sends the response itself and returns
+ * null when there is nothing usable.
+ */
+async function resolveAiReport(req, res) {
+  const username = req.session.name;
+  const saved = getReport(String(req.body?.report_id || ""), username);
+
+  if (saved) {
+    return saved;
+  }
+
+  if (req.file) {
+    const buffer = req.file.buffer;
+
+    if (buffer.length < 5 || buffer.subarray(0, 5).toString("latin1") !== "%PDF-") {
+      res.status(400).json({ ok: false, error: "The uploaded file is not a valid PDF." });
+      return null;
+    }
+
+    if (!GEMINI_API_KEY) {
+      res.status(503).json({ ok: false, error: "Gemini API key is not configured." });
+      return null;
+    }
+
+    try {
+      const file = await uploadPdfToGemini(buffer, GEMINI_MODEL);
+      const filename = decodeFilename(req.file.originalname).split(/[\\/]/).pop();
+      const id = cacheReport({ username, filename, file, company: null, financials: null });
+
+      await logEvent({ username, eventType: "pdf_upload", filename, status: "accepted" });
+
+      return { ...reportCache.get(id), id };
+    } catch (error) {
+      res
+        .status(error instanceof GeminiError ? error.httpStatus : 500)
+        .json({ ok: false, error: error instanceof GeminiError ? error.message : "Could not prepare the report for AI." });
+      return null;
+    }
+  }
+
+  res.status(410).json({
+    ok: false,
+    code: "report_expired",
+    error: "The saved report is no longer available. Choose “Select report for AI” and pick the PDF again."
+  });
+
+  return null;
+}
+
+function reportIdFor(entry) {
+  if (entry.id) {
+    return entry.id;
+  }
+
+  for (const [id, candidate] of reportCache) {
+    if (candidate === entry) {
+      return id;
+    }
+  }
+
+  return null;
+}
+
+async function runAiRoute(req, res, { startedEvent, successEvent, failedEvent, work }) {
+  const username = req.session.name;
+
+  if (!GEMINI_API_KEY) {
+    return res.status(503).json({ ok: false, error: "Gemini API key is not configured." });
+  }
+
+  if (activeExtractions >= MAX_CONCURRENT_EXTRACTIONS) {
+    return res.status(503).json({
+      ok: false,
+      error: "FinSight is busy with other requests. Please try again in a minute."
+    });
+  }
+
+  activeExtractions += 1;
+
+  try {
+    const entry = await resolveAiReport(req, res);
+
+    if (!entry) {
+      return;
+    }
+
+    const base = {
+      username,
+      filename: entry.filename,
+      company: entry.company?.name || null,
+      reportYear: entry.financials?.length
+        ? entry.financials[entry.financials.length - 1].year
+        : null
+    };
+
+    await logEvent({ ...base, eventType: startedEvent, status: "started", geminiModel: GEMINI_MODEL });
+
+    try {
+      const output = await work(entry);
+
+      await logEvent({ ...base, eventType: successEvent, status: "success", geminiModel: output.model });
+
+      res.json({
+        ok: true,
+        report_id: reportIdFor(entry),
+        provider: "gemini",
+        model: output.model,
+        ...output.body
+      });
+    } catch (error) {
+      const known = error instanceof GeminiError;
+
+      if (!known) {
+        console.error("AI request crashed:", error);
+      }
+
+      const message = known ? error.message : "The AI request failed unexpectedly. Please try again.";
+
+      await logEvent({ ...base, eventType: failedEvent, status: "failed", geminiModel: GEMINI_MODEL, errorMessage: message });
+
+      // Questions can still be answered from extracted figures.
+      if (work.fallback) {
+        const fallback = work.fallback(entry);
+
+        if (fallback) {
+          return res.json({
+            ok: true,
+            report_id: reportIdFor(entry),
+            provider: "local",
+            model: null,
+            fallback: true,
+            notice: message,
+            ...fallback
+          });
+        }
+      }
+
+      res.status(known ? error.httpStatus : 500).json({ ok: false, error: message });
+    }
+  } finally {
+    activeExtractions -= 1;
+  }
+}
+
+app.post("/api/ai/analyze-report", requireAuth, receiveReport, (req, res) =>
+  runAiRoute(req, res, {
+    startedEvent: "analysis_started",
+    successEvent: "analysis_success",
+    failedEvent: "analysis_failed",
+    work: async entry => {
+      const { data, model } = await runGemini({
+        pdfPart: { fileData: { mimeType: "application/pdf", fileUri: entry.file.uri } },
+        prompt: ANALYSIS_PROMPT,
+        schema: buildAnalysisSchema(),
+        system: AI_SYSTEM_INSTRUCTION,
+        maxTokens: 8192
+      });
+
+      return { model, body: { analysis: normalizeAnalysis(data) } };
+    }
+  })
+);
+
+app.post("/api/ai/ask", requireAuth, receiveReport, (req, res) => {
+  const question = cleanText(req.body?.question, 1000);
+
+  if (!question || question.length < 3) {
+    return res.status(400).json({ ok: false, error: "Please type a question about the report." });
+  }
+
+  const work = async entry => {
+    const { data, model } = await runGemini({
+      pdfPart: { fileData: { mimeType: "application/pdf", fileUri: entry.file.uri } },
+      prompt: buildAskPrompt(question, entry.company, entry.financials),
+      schema: buildAskSchema(),
+      system: AI_SYSTEM_INSTRUCTION,
+      maxTokens: 4096
+    });
+
+    return { model, body: { question, ...normalizeAnswer(data) } };
+  };
+
+  work.fallback = entry => {
+    const answer = localFallbackAnswer(entry.company, entry.financials);
+
+    return answer ? { question, ...answer } : null;
+  };
+
+  return runAiRoute(req, res, {
+    startedEvent: "question_asked",
+    successEvent: "question_answered",
+    failedEvent: "question_failed",
+    work
+  });
+});
 
 /* ---------- Admin: usage history as Excel ---------- */
 
